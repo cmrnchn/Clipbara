@@ -99,6 +99,7 @@ targets:
       - path: Clipbara/Utilities/WheelScrollTranslation.swift
       - path: Clipbara/Utilities/ClipboardCapturePolicy.swift
       - path: Clipbara/Utilities/CaptureSafety.swift
+      - path: Clipbara/Utilities/BackupMergePolicy.swift
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.minsang.ClipbaraTests
