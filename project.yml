@@ -95,7 +95,13 @@ targets:
     sources:
       - path: Tests
       - path: Clipbara/Utilities/PanelTabShortcut.swift
+      - path: Clipbara/Utilities/PasteboardChangeTracker.swift
       - path: Clipbara/Utilities/WheelScrollTranslation.swift
+      - path: Clipbara/Utilities/ClipboardCapturePolicy.swift
+      - path: Clipbara/Utilities/CaptureSafety.swift
+      - path: Clipbara/Utilities/BackupMergePolicy.swift
+      - path: Clipbara/Services/StoreManager.swift
+      - path: Clipbara/Utilities/SensitiveRuleBackup.swift
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.minsang.ClipbaraTests

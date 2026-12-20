@@ -6,15 +6,20 @@ import CryptoKit
 @Observable
 final class ClipboardMonitor {
     private var timer: Timer?
-    private var lastChangeCount: Int = 0
     private let classifier = ContentTypeClassifier()
     private let screenshotManager = ScreenshotManager()
     private var modelContext: ModelContext?
     private var excludedBundleIds: Set<String> = []
     private var sensitiveRules: [SensitiveRule] = []
-    private var shouldSkipNextChange: Bool = false
+    private var changeTracker = PasteboardChangeTracker(changeCount: 0)
     private var expectingScreenshot: Bool = false
     private var pollTickCount: Int = 0
+    /// Set for the duration of one capture. AppleScript domain checks spin the
+    /// main run loop, which can deliver a nested workspace notification.
+    /// Skipping that nested call leaves any newer pasteboard change unconsumed
+    /// so the next poll records it.
+    private var isCapturingPasteboard: Bool = false
+    private var deactivationObserver: NSObjectProtocol?
 
     private var sensitiveTTLSeconds: Double {
         let stored = UserDefaults.standard.double(forKey: "sensitiveTTLSeconds")
@@ -30,10 +35,11 @@ final class ClipboardMonitor {
 
     func start(modelContext: ModelContext) {
         self.modelContext = modelContext
-        lastChangeCount = NSPasteboard.general.changeCount
+        changeTracker = PasteboardChangeTracker(changeCount: NSPasteboard.general.changeCount)
         loadExcludedApps()
         loadSensitiveRules()
         isMonitoring = true
+        installDeactivationObserver()
 
         timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             Task { @MainActor in
@@ -45,6 +51,7 @@ final class ClipboardMonitor {
     func stop() {
         timer?.invalidate()
         timer = nil
+        removeDeactivationObserver()
         isMonitoring = false
     }
 
@@ -68,43 +75,61 @@ final class ClipboardMonitor {
             purgeExpiredSensitiveItems()
         }
 
+        capturePasteboardChange(from: NSWorkspace.shared.frontmostApplication)
+    }
+
+    /// Records a pasteboard change attributed to `sourceApp`.
+    ///
+    /// Polling alone mis-attributes copies. The timer only notices a change up
+    /// to half a second later, and by then the user has often already switched
+    /// to the app they want to paste into — the normal path for a password
+    /// copied out of a banking site or a sensitive app. That lands the secret
+    /// in plaintext history, where it is backed up and never auto-erased.
+    /// App exclusion is skipped the same way.
+    ///
+    /// `NSWorkspace.didDeactivateApplicationNotification` fires at the moment
+    /// of the switch, while the pasteboard change still belongs to the app
+    /// that just resigned. Copies with no app switch keep using the frontmost
+    /// app on the next poll.
+    private func capturePasteboardChange(from sourceApp: NSRunningApplication?) {
+        guard !isCapturingPasteboard else { return }
+        isCapturingPasteboard = true
+        defer { isCapturingPasteboard = false }
+
         let pasteboard = NSPasteboard.general
         let currentCount = pasteboard.changeCount
 
-        guard currentCount != lastChangeCount else { return }
-        lastChangeCount = currentCount
-
-        if shouldSkipNextChange {
-            shouldSkipNextChange = false
-            expectingScreenshot = false
-            return
-        }
-
-        // Check excluded apps
-        if let frontApp = NSWorkspace.shared.frontmostApplication,
-           let bundleId = frontApp.bundleIdentifier,
-           excludedBundleIds.contains(bundleId) {
-            expectingScreenshot = false
-            return
-        }
+        // Our own paste already advanced `changeTracker` to the post-write
+        // count. A copy made after that still changes the count and is kept.
+        guard changeTracker.consume(currentCount) else { return }
 
         guard let content = classifier.classify(pasteboard) else {
             expectingScreenshot = false
             return
         }
 
-        let hash = SHA256.hash(data: content.rawData)
-            .compactMap { String(format: "%02x", $0) }
-            .joined()
+        // Excluded apps are not recorded. An explicit screenshot is classified
+        // first so it can be kept: the shot lands after the user is back in the
+        // app they captured, which is often the excluded one.
+        let keepScreenshot = CaptureSafety.shouldRecordDespiteExclusion(
+            expectingScreenshot: expectingScreenshot,
+            isImage: content.contentType == .image
+        )
+        if !keepScreenshot,
+           let bundleId = sourceApp?.bundleIdentifier,
+           excludedBundleIds.contains(bundleId) {
+            expectingScreenshot = false
+            return
+        }
+
+        let isSensitive = matchesSensitiveRule(frontApp: sourceApp)
+        let hash = contentIdentity(of: content.rawData, isSensitive: isSensitive)
 
         // Duplicate check within last 10 seconds
         if isDuplicate(hash: hash) {
             expectingScreenshot = false
             return
         }
-
-        let sourceApp = NSWorkspace.shared.frontmostApplication
-        let isSensitive = matchesSensitiveRule(frontApp: sourceApp)
 
         // Determine source type: screenshot if expectingScreenshot and it's an image
         let sourceType: SourceType = (expectingScreenshot && content.contentType == .image) ? .screenshot : .clipboard
@@ -136,20 +161,22 @@ final class ClipboardMonitor {
         refreshLatestItems()
     }
 
-    /// 히스토리 제한 초과 시 오래된 아이템 삭제 (isPinned 아이템 보존)
+    /// Drops the oldest durable clips once history exceeds the limit.
+    /// Pinned clips stay. Sensitive clips are excluded — they expire on their own.
     private func cleanupOldItems() {
         guard let modelContext, historyLimit > 0 else { return }
 
+        // Same rule as ClipboardCapturePolicy.isEvictable.
         let countDescriptor = FetchDescriptor<ClipboardItem>(
-            predicate: #Predicate { !$0.isPinned }
+            predicate: #Predicate { !$0.isPinned && !$0.isSensitive }
         )
-        let unpinnedCount = (try? modelContext.fetchCount(countDescriptor)) ?? 0
+        let evictableCount = (try? modelContext.fetchCount(countDescriptor)) ?? 0
 
-        guard unpinnedCount > historyLimit else { return }
+        guard evictableCount > historyLimit else { return }
 
-        let deleteCount = unpinnedCount - historyLimit
+        let deleteCount = evictableCount - historyLimit
         var fetchDescriptor = FetchDescriptor<ClipboardItem>(
-            predicate: #Predicate { !$0.isPinned },
+            predicate: #Predicate { !$0.isPinned && !$0.isSensitive },
             sortBy: [SortDescriptor(\.copiedAt, order: .forward)]
         )
         fetchDescriptor.fetchLimit = deleteCount
@@ -170,6 +197,17 @@ final class ClipboardMonitor {
             modelContext.delete(item)
         }
         try? modelContext.save()
+    }
+
+    private func contentIdentity(of data: Data, isSensitive: Bool) -> String {
+        switch ClipboardCapturePolicy.identityAlgorithm(isSensitive: isSensitive) {
+        case .sha256:
+            return SHA256.hash(data: data)
+                .map { String(format: "%02x", $0) }
+                .joined()
+        case .keyedMac:
+            return SensitiveEncryptionService.fingerprint(of: data)
+        }
     }
 
     private func isDuplicate(hash: String) -> Bool {
@@ -203,8 +241,10 @@ final class ClipboardMonitor {
         return pngData
     }
 
-    func skipNextChange() {
-        shouldSkipNextChange = true
+    /// Ignore the pasteboard generation this process just wrote. Call immediately
+    /// after the write, on the main thread, so a later user copy is still recorded.
+    func noteOwnPasteboardWrite() {
+        changeTracker.noteOwnWrite(changeCount: NSPasteboard.general.changeCount)
     }
 
     func captureScreenshot() {
@@ -217,6 +257,34 @@ final class ClipboardMonitor {
                 expectingScreenshot = false
             }
         }
+    }
+
+    private func installDeactivationObserver() {
+        removeDeactivationObserver()
+        deactivationObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didDeactivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            MainActor.assumeIsolated {
+                guard let self, self.isMonitoring else { return }
+                // Missing payload means we cannot attribute the copy. Leave the
+                // change for the poll, which uses the current frontmost app.
+                guard let resigned = Self.resignedApplication(in: notification) else { return }
+                self.capturePasteboardChange(from: resigned)
+            }
+        }
+    }
+
+    private func removeDeactivationObserver() {
+        if let deactivationObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(deactivationObserver)
+            self.deactivationObserver = nil
+        }
+    }
+
+    private static func resignedApplication(in notification: Notification) -> NSRunningApplication? {
+        notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
     }
 
     func loadExcludedApps() {
