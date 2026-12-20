@@ -101,6 +101,7 @@ targets:
       - path: Clipbara/Utilities/CaptureSafety.swift
       - path: Clipbara/Utilities/BackupMergePolicy.swift
       - path: Clipbara/Services/StoreManager.swift
+      - path: Clipbara/Utilities/SensitiveRuleBackup.swift
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.minsang.ClipbaraTests
